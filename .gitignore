@@ -1,0 +1,77 @@
+# Virtual environments
+venv/
+.env/
+.venv/
+
+# Python temporary files
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.pdb
+
+# Jupyter files
+.ipynb_checkpoints/
+
+# Logs
+*.log
+
+# Cache
+*.cache/
+*.mypy_cache/
+*.pytest_cache/
+*.tox/
+
+# System files
+.DS_Store
+Thumbs.db
+
+# Temporary results / outputs
+*.out
+*.tmp
+*.swp
+*.bak
+
+# Large data
+brain_data/spc-02
+brain_data/spc-02-output
+brain_data/spc-02-debug
+brain_data/*_epo-all_dissection/
+brain_data/verification/
+brain_data/verificationA/
+brain_data/output/
+brain_data/output_v2/
+brain_data/closed_solid
+!brain_data/closed_solid/output.ply
+!brain_data/closed_solid/output_scalar_fields.ply
+
+*.nii
+*.nii.gz
+*.fdf
+*.pgm
+*.npy
+*.npz
+
+# Generated images/outputs
+Images_output/
+*.png
+*.jpg
+!sub-02_epo-01_ref-01_mesh.jpg
+*.tiff
+*.pdf
+!report/rapport.pdf
+
+# LaTeX build files
+*.aux
+*.toc
+
+# Editor/IDE config
+.idea/
+*.code-workspace
+
+# Ignore all mov
+*.mov
+*.mp4
+!process-steps.mp4
+!data-issues.mp4
+sequence-03-1.gif

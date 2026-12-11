@@ -1,0 +1,751 @@
+% Rapport détaillé du travail sur la fermeture des maillages de dissection BraDiPho.
+% Compilation (depuis report/) : pdflatex rapport.tex (deux fois, pour la table des matières)
+% Figures et tableau de l'annexe : python scripts/make_figures.py (depuis la racine : report/scripts/...)
+
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[french]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=2pt,topsep=4pt}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\graphicspath{{figures/}}
+
+\title{Fermeture automatique des maillages de dissection BraDiPho\\[4pt]
+\large Rapport détaillé : diagnostic, corrections, expériences et validation}
+\author{Guillaume Choquette\\ Stage SCIL, Université de Sherbrooke}
+\date{Novembre 2026}
+
+\begin{document}
+\maketitle
+
+\begin{center}
+\begin{minipage}{0.85\linewidth}
+\small\textbf{Note.} Ce rapport n'était pas exigé par mon superviseur. Je l'ai rédigé surtout comme aide-mémoire de
+tout le travail effectué, puisque je devrai fort probablement présenter mon abstract dans quelques mois. Le correcteur
+du projet de fin de baccalauréat ou le superviseur peuvent le lire s'ils le souhaitent.
+\end{minipage}
+\end{center}
+
+\begin{abstract}
+Les maillages photogrammétriques du jeu de données BraDiPho représentent un hémisphère cérébral à chaque époque
+d'une dissection, mais ils sont ouverts sur la face médiale non photographiée. Le script de fermeture que j'avais
+écrit en 2025 fonctionnait sur la première époque d'un spécimen et inversait des parties du maillage sur les suivantes. Ce rapport
+décrit le diagnostic de ce problème, la reconstruction progressive d'un pipeline robuste (orientation, triangulation,
+réparation des défauts non-manifold, caps plans et courbes, nettoyage des fragments), les expériences menées et
+abandonnées, puis la validation sur les 130 époques des 12 spécimens. Les 130 époques sont maintenant étanches. Leurs
+volumes s'écartent en moyenne de 0,36\,\% de ceux de MeshFix, une méthode indépendante. L'analyse des variations de
+volume entre époques montre enfin que la principale limite n'est pas la fermeture elle-même, mais la position du bord
+du scan. Ce bord se déplace de quelques millimètres d'une époque à l'autre, et chaque millimètre change le volume de
+2 à 4\,\%.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ===========================================================================
+\section{Contexte et objectif}
+
+BraDiPho (\emph{Brain Dissection Photogrammetry}) met à disposition des maillages texturés de dissections de
+cerveaux humains. Pour chaque spécimen, un hémisphère est photographié à plusieurs \emph{époques} successives, au fil
+de la dissection. La face médiale, posée sur son support, n'est pas photographiée. Chaque maillage présente donc une
+grande ouverture, ainsi que de nombreux petits trous et défauts de scan (figure~\ref{fig:rendu}).
+
+L'objectif est de calculer le volume de chaque époque. Il faut pour cela fermer le maillage de manière à obtenir un
+solide \textbf{étanche} : aucune arête de bord, aucune arête partagée par plus de deux faces (non-manifold) et des
+normales orientées de façon cohérente vers l'extérieur. Une fois étanche, le volume se calcule par la somme des
+volumes signés des tétraèdres formés par chaque face et l'origine.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{rendu_fermeture.png}
+  \caption{Une époque qui se ferme bien (spc-01, époque 01). (a) Maillage photogrammétrique texturé. (b) Face non
+  photographiée, ouverte ; les bords sont en rouge. (c) Maillage fermé et étanche, avec les caps en rouge.}
+  \label{fig:rendu}
+\end{figure}
+
+\subsection{Données}
+
+Les 12 spécimens disséqués disponibles sur BraDiPho ont été téléchargés (fichiers \code{.ply} seulement ; les
+fichiers \code{.bin} sont des projets CloudCompare). Ils totalisent \textbf{130 époques}, dont 15 époques
+« b » (par exemple \code{epo-07b}), dont la signification n'est pas documentée dans les données. Visuellement, une
+époque et sa variante « b » sont très semblables : il pourrait s'agir de deux versions du même maillage. Elles sont
+exclues de toutes les comparaisons de volume entre époques consécutives.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccccccccccc}
+\toprule
+Spécimen & 01 & 02 & 04 & 06 & 07 & 10 & 12 & 15 & 16 & 17 & 18 & 19 \\
+\midrule
+Hémisphère & R & L & R & L & L & L & R & L & R & L & R & L \\
+Époques & 11 & 10 & 10 & 10 & 12 & 12 & 12 & 14 & 12 & 7 & 8 & 12 \\
+\bottomrule
+\end{tabular}
+\caption{Spécimens BraDiPho utilisés (130 époques au total, époques « b » comprises).}
+\end{table}
+
+\subsection{Point de départ}
+
+Le script \code{close_planar_hole.py}, que j'avais écrit en 2025, extrayait les boucles de bord, ajustait un plan à chacune, triangulait la
+boucle projetée (\code{Delaunay2D} de VTK), reliait la boucle 3D à sa projection par une \emph{bande latérale}, puis
+fusionnait le tout. Il fermait l'époque 1 de spc-02, mais des parties du maillage s'inversaient sur les époques
+suivantes. Copilot avait proposé un correctif : un vote comparant le sens des arêtes du cap à celui des arêtes de
+bord du maillage, pour décider s'il fallait retourner le cap.
+
+% ===========================================================================
+\section{Diagnostic initial}
+
+\subsection{Le correctif de Copilot}
+
+L'hypothèse de Copilot (l'orientation du cap dépend du sens de parcours arbitraire de la boucle) était juste, mais
+son implémentation avait deux défauts :
+\begin{itemize}
+  \item le vote comparait des \emph{indices du cap} à des \emph{indices du maillage}, qui ne correspondent pas : il ne
+  retournait donc jamais le cap ;
+  \item sans \texttt{-{}-meshFilter}, deux points de boucle à moins de $10^{-6}$ étaient fusionnés et le script plantait.
+\end{itemize}
+Il a été retiré.
+
+\subsection{Les vraies causes des inversions}
+
+\begin{enumerate}
+  \item \textbf{Un retournement inconditionnel.} Le cap subissait toujours un \code{flip_faces()}, alors que le sens de
+  la boucle extraite dépend de l'ordre des arêtes dans le fichier. Selon l'époque, le cap était juste ou inversé.
+  \item \textbf{La moitié de la bande latérale était inversée.} Chaque quadrilatère $(a, b, b', a')$ de la bande était
+  coupé en $[a, b, a']$ et $[a', b', b]$ : l'arête partagée $b \to a'$ est parcourue dans le \emph{même} sens par les
+  deux triangles, qui ont donc des orientations opposées (figure~\ref{fig:bande}). Sur une boucle de 8 points, cela
+  donne 16 conflits d'orientation.
+  \item \textbf{Un masquage par VTK.} Le \code{compute_normals(auto_orient_normals=True)} final propageait une
+  orientation cohérente sur tout le maillage. Sur un maillage propre, il masquait les deux défauts précédents. Sur un
+  maillage avec des arêtes non-manifold, il propageait l'erreur à travers les défauts et retournait des régions
+  entières.
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\linewidth]{bande_laterale.png}
+  \caption{Les deux triangles d'un quadrilatère de la bande latérale, qui relie la boucle du maillage ($a, b$) à sa
+  projection sur le plan du cap ($a', b'$). (a) Dans mon code de 2025, l'arête $b \to a'$ est parcourue dans le même
+  sens par les deux triangles, qui sont donc d'orientations opposées. (b) La correction $[a', b, b']$ rend les deux
+  triangles cohérents.}
+  \label{fig:bande}
+\end{figure}
+
+Sur l'époque 1, les conflits d'orientation avant le \code{compute_normals} final passent de 3\,079 (code de 2025) à 0
+(corrigé). Le résultat est le même sur le maillage retourné, qui imite ce qui varie d'une époque à l'autre.
+
+% ===========================================================================
+\section{Reconstruction du pipeline, étape par étape}
+
+Chaque correction a été validée sur les 130 époques. La figure~\ref{fig:historique} et le
+tableau~\ref{tab:historique} résument l'effet de chaque étape.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{historique_defauts.png}
+  \caption{Arêtes ouvertes et conflits d'orientation restants sur les 130 époques après chaque étape (échelle
+  logarithmique ; les identifiants sont ceux des commits).}
+  \label{fig:historique}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.6cm}LL}
+\toprule
+Étape & Problème & Correction et effet \\
+\midrule
+1. Orientation & Retournement inconditionnel, bande latérale à moitié inversée, propagation VTK à travers les défauts.
+& Boucle orientée une fois contre l'enroulement du maillage (vote majoritaire), bande corrigée, triangles du cap
+enroulés comme la boucle, triangles dégénérés retirés, plus de réordonnancement par VTK. Arêtes ouvertes
+52\,441 $\to$ 660 ; conflits 72\,431 $\to$ 2\,889 ; volumes négatifs 6 $\to$ 0. \\
+2. Boucles qui se recoupent & 66 boucles sur 794 ne se projettent pas sur leur plan comme un polygone simple : la
+triangulation plane laisse des trous et des chevauchements. & Cap courbe (section~\ref{sec:courbe}). Arêtes ouvertes
+660 $\to$ 30. \\
+3. Triangulation & \code{Delaunay2D} écarte les points plus proches que sa tolérance ($10^{-5}$ de la diagonale) : un
+segment presque parallèle à la normale devient minuscule une fois projeté et son sommet disparaît. Il perd aussi des
+arêtes contraintes près d'un zigzag du bord. & Triangle (Shewchuk), options \code{pYQ} : arêtes contraintes
+garanties, triangles hors du polygone retirés, aucun point ajouté sur le bord. Arêtes ouvertes 30 $\to$ 15, environ
+15\,\% plus rapide. \\
+4. Non-manifold et côté du plan & 380 arêtes non-manifold sur 101 époques. Le signe de la normale SVD est arbitraire :
+le plan tombait parfois à l'intérieur du cerveau, et le cap y retirait une tranche (jusqu'à environ 35\,\% du volume).
+& Suppression des rabats, séparation des feuillets, raccord des caps par indices, indice « extérieur » tiré des
+normales du bord. Écart de volume moyen à la référence : 16,4\,\% $\to$ 0,4\,\%. \\
+5. Passes finales & 1 à 3 arêtes non-manifold restantes, volontairement non séparées aux sommets de bord. & Trois
+passes après le capping. \textbf{130/130 étanches} (69 avant). \\
+6. Vérification visuelle & 29 époques avec un défaut visible (section~\ref{sec:visuel}). & Démêlage des plis, raccord
+des chaînes, nettoyage des fragments. Époques avec un cap courbe 38 $\to$ 12. \\
+7. Option B & Plis plus longs que 20 sommets. & Démêlage jusqu'à 10\,\% de la boucle, avec garde-fou sur le volume
+(section~\ref{sec:ab}). Époques avec un cap courbe 12 $\to$ 11. \\
+\bottomrule
+\end{tabularx}
+\caption{Les étapes de la reconstruction et leur effet mesuré sur les 130 époques.}
+\label{tab:historique}
+\end{table}
+
+% ===========================================================================
+\section{Le pipeline final}
+
+Le script \code{close_opening_scripts/close_planar_hole.py} enchaîne huit étapes.
+
+\subsection{Chargement et réparation de l'entrée}
+
+Le maillage est triangulé, les points dupliqués sont fusionnés, et les arêtes plus courtes que \texttt{-{}-meshFilter}
+($10^{-5}$ pour BraDiPho) sont réduites. Les défauts qui rendent le bord ambigu sont ensuite réparés :
+\begin{itemize}
+  \item \code{remove_duplicate_faces} : triangles présents deux fois, souvent enroulés en sens opposés (rabat
+  d'épaisseur nulle) ;
+  \item \code{remove_small_flaps} : patchs de 20 faces au plus, accrochés à la surface par une seule arête
+  non-manifold ;
+  \item \code{remove_small_open_fragments} : petites parties isolées et ouvertes (1\,000 faces au plus), des débris de
+  scan qui seraient sinon fermés vers l'intérieur et vus comme des taches bleues ;
+  \item \code{split_non_manifold_edges} : autour d'une arête partagée par plus de deux faces, les faces sont appariées
+  par angle et les sommets dupliqués en éventail, pour que chaque feuillet devienne manifold. Les sommets de bord ne
+  sont pas séparés : sinon, deux ouvertures qui se touchent fusionnent en une boucle en 8 ;
+  \item \code{make_orientation_consistent} : propagation de l'enroulement par les arêtes manifold seulement (la
+  propagation de VTK traverse aussi les arêtes non-manifold), en gardant l'enroulement majoritaire de chaque patch ;
+  \item \code{orient_outward} : retournement global si le volume signé est négatif.
+\end{itemize}
+
+\subsection{Extraction des boucles de bord}
+
+\code{extract_boundary_loops} parcourt le bord arête par arête. Là où deux ouvertures partagent un sommet, la boucle
+est découpée en boucles simples. Une arête non-manifold peut couper le bord d'une ouverture en chaînes ouvertes :
+elles sont raccordées bout à bout par les arêtes non-manifold qui relient leurs extrémités
+(\code{_join_open_chains}). Refermer chaque chaîne sur elle-même ajoutait un bord de plusieurs centimètres en travers
+de l'ouverture (101,7\,mm sur spc-04 époque 01).
+
+\subsection{Le cap plan}
+
+La boucle est d'abord ordonnée \emph{contre} l'enroulement du maillage, pour que le cap soit orienté correctement
+par construction (\code{_orient_loop_against_mesh}). Ensuite :
+\begin{enumerate}
+  \item un plan est ajusté à la boucle par SVD ;
+  \item si la boucle projetée se recoupe seulement en des plis d'au plus 10\,\% de ses sommets (au moins 20 ; souvent
+  un micro-pli de trois sommets), chaque pli est aligné sur sa corde, dans le plan
+  (\code{untangle_projected_loop}, figure~\ref{fig:plis}) ;
+  \item le plan est déplacé au point le plus haut de la boucle, \emph{du côté extérieur} du maillage (donné par les
+  normales des faces du bord) ;
+  \item une grille de graines est gardée à l'intérieur d'un décalage intérieur du polygone (shapely) ;
+  \item le polygone est triangulé par Triangle (Delaunay contrainte) ;
+  \item une bande latérale relie la boucle 3D à sa projection, avec les triangles $[i, j, i']$ et $[i', j, j']$.
+\end{enumerate}
+\textbf{Garde-fou (option B).} Si un pli de plus de 20 sommets a dû être démêlé, le cap plan n'est gardé que si le
+coin de volume qu'il ajoute (entre le cap et un éventail plat sur la boucle) reste sous 5\,\% du volume du cerveau
+(\code{MAX_WEDGE_FRACTION}). Sinon, l'ouverture reçoit un cap courbe.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\linewidth]{demelage_plis.png}
+  \caption{Démêlage des plis d'une boucle projetée (exemple synthétique, calculé avec la fonction du script). (a) Un
+  micro-pli (deux sommets échangés) et un pli plus long font se recouper la boucle, qui n'est plus un polygone
+  simple. (b) Les sommets de chaque pli (en rouge) sont alignés sur sa corde : le cap peut rester plan.}
+  \label{fig:plis}
+\end{figure}
+
+\subsection{Le cap courbe}\label{sec:courbe}
+
+Quand aucun plan ne convient, la boucle est paramétrée sur un disque unité par longueur d'arc. Des graines sont
+placées à l'intérieur du polygone, et le disque est triangulé par Qhull : le \code{Delaunay2D} de VTK produisait des
+chevauchements sur des points cocycliques. Les sommets de la boucle gardent leur position exacte, et les sommets
+intérieurs sont placés par interpolation harmonique (équation de Laplace, résolue par \code{splu}), ce qui donne une
+membrane lisse. Un avertissement est affiché.
+
+\subsection{Assemblage, passes finales et nettoyage}
+
+\begin{itemize}
+  \item \textbf{Assemblage par indices} (\code{_attach_caps}). Chaque cap commence par les sommets de sa boucle,
+  dans l'ordre. Une fusion de points coïncidents rejoindrait les sommets dupliqués lors de la réparation.
+  \item \textbf{Trois passes de réparation} :
+  \begin{itemize}
+    \item nouvelle séparation des arêtes non-manifold, maintenant que les sommets de bord sont couverts ;
+    \item sur une arête impossible à séparer, seule la paire de faces qui prolonge le mieux la surface est gardée ;
+    \item les petits trous ainsi ouverts sont bouchés par un cap ou un éventail (\code{_make_repair_cap}).
+  \end{itemize}
+  \item \textbf{Nettoyage des parties} :
+  \begin{itemize}
+    \item les parties qui flottent à l'intérieur du cerveau (leur volume était soustrait ou compté en double) sont
+    retirées ;
+    \item les blobs situés à plus de 5\,\% de la diagonale de la boîte englobante (environ 10\,mm) sont retirés ;
+    \item chaque partie restante est orientée vers l'extérieur.
+  \end{itemize}
+  \item \textbf{Vérification} : le volume n'est calculé que si le maillage n'a ni arête de bord ni arête non-manifold.
+\end{itemize}
+
+\subsection{Outils autour du script}
+
+\begin{itemize}
+  \item \code{batch_close_all.py} ferme les 130 époques en parallèle (4 processus) et écrit un fichier
+  \code{results.csv}. Un traitement interrompu peut être relancé. Une époque prend de 7\,s à environ 5\,min, avec
+  une médiane de 39\,s.
+  \item 31 tests unitaires (\code{tests/test_close_planar_hole.py}) couvrent :
+  \begin{itemize}
+    \item la réparation et les fragments ;
+    \item les arêtes non-manifold et les boucles ;
+    \item la bande latérale et la triangulation ;
+    \item le côté du plan, le démêlage et le garde-fou ;
+    \item les trois types de caps, pour les quatre combinaisons de sens du maillage et de la boucle.
+  \end{itemize}
+  \item Le code suit PEP~8 (ruff), avec des docstrings numpydoc.
+\end{itemize}
+
+% ===========================================================================
+\section{Vérifications visuelles}\label{sec:visuel}
+
+Étanche ne veut pas dire correct : toutes les époques fermées ont été inspectées dans CloudCompare.
+
+\subsection{Première vérification}
+
+Sur 130 époques, 29 présentent un défaut visible. Tous les spécimens spc-01, 02, 16 et 18 sont sans défaut.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{4.8cm}L}
+\toprule
+Cause & Époques & Constat \\
+\midrule
+Cap courbe sur une grande ouverture & 25 des 29 & Toute époque avec un cap courbe de plus de 100 sommets a un
+défaut. Sur la plupart, le croisement de la boucle projetée est un \textbf{seul micro-pli de trois sommets}, d'aire
+nulle, qui suffit à remplacer toute la coupe par une membrane courbe. \\
+Blob flottant & spc-07 e09b, spc-10 e07b, spc-15 e02 (vus) ; spc-10 e06, e10, spc-07 e10b (analyse) & Morceau de
+scan isolé, à 23 à 66\,mm du cerveau. \\
+Petit fragment fermé vers l'intérieur & spc-06 e07, spc-15 e11, spc-17 e04 & Débris de 57 à 130 faces à la coupe,
+avec un trou : fermé, mais seul le maillage global était orienté vers l'extérieur (tache bleue). \\
+Lambeau sous le cap plan & spc-17 e04 & Petit trou de la surface, 0,1\,mm sous le cap : on en voit le revers. \\
+Débris inversés & Jusqu'à 40 fragments par époque & Invisibles de l'extérieur, mais leur volume était soustrait. \\
+\bottomrule
+\end{tabularx}
+\caption{Causes des défauts trouvés à la première vérification visuelle.}
+\end{table}
+
+\subsection{Corrections et deuxième vérification}
+
+Les corrections ajoutées au pipeline sont les suivantes :
+\begin{itemize}
+  \item le démêlage des plis de 20 sommets au plus ;
+  \item le raccord des chaînes ouvertes ;
+  \item le retrait des fragments ouverts, intérieurs et éloignés ;
+  \item l'orientation de chaque partie vers l'extérieur.
+\end{itemize}
+Leurs effets :
+\begin{itemize}
+  \item les époques avec un cap courbe passent de 38 à 12 (figure~\ref{fig:courbes}) ;
+  \item les parties séparées passent de 5\,610 à 1\,524 sur les 130 époques ;
+  \item les volumes changent de 0 à +2,8\,\% (+0,1\,\% en moyenne).
+\end{itemize}
+À la deuxième vérification, 21 des 29 époques sont corrigées. Les époques restantes ont une ouverture vraiment
+repliée, ou de petits trous sous le cap (figure~\ref{fig:defauts}).
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.48\linewidth]{caps_courbes.png}
+  \caption{Nombre d'époques avec au moins un cap courbe, avant tout démêlage, avec le démêlage des plis de 20 sommets
+  au plus, puis avec l'option B. Certains des caps courbes restants sont minuscules (quelques sommets).}
+  \label{fig:courbes}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{rendu_defauts.png}
+  \caption{Les défauts qui restent. (a) Ouverture repliée fermée par un cap courbe (spc-07 époque 02) : les zones
+  bleues sont des faces vues de dos, là où la membrane harmonique se replie. (b) Petits trous et lambeaux de tissu
+  juste sous le cap plan (spc-15 époque 08).}
+  \label{fig:defauts}
+\end{figure}
+
+% ===========================================================================
+\section{Expériences}
+
+\subsection{Plans inclinés (abandonné)}
+
+Quand la projection SVD n'était pas valide, une version du code essayait des normales inclinées de 10° à 60° et les
+autres axes SVD. Elle fermait plus d'époques, mais j'avais validé cette étape en ne comparant que les arêtes.
+Comparés ensuite à une référence de volume, les plans inclinés plaçaient le cap loin de la boucle sur les grandes
+ouvertures et faussaient le volume de 22 époques, jusqu'à +100\,\%. Ils ont été retirés : une projection invalide
+donne directement un cap courbe. Leçon retenue : chaque modification est désormais validée aussi sur les volumes.
+
+\subsection{Plan de l'époque 1 comme référence commune (non intégré)}
+
+\textbf{Idée.} Puisque les époques d'un même spécimen partagent la coupe médiale, imposer le plan de l'époque 1 à la
+grande ouverture des époques suivantes pourrait rendre les volumes plus comparables.
+
+\textbf{Variantes.} A : exactement le même plan dans l'espace. B : la même normale, posée au sommet de chaque boucle.
+
+\textbf{Critère.} Le nombre de hausses de volume entre époques consécutives, et leur cumul en pourcentage du volume de
+l'époque 1. Une dissection ne fait que retirer du tissu, donc ces hausses ne devraient pas exister.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+Spécimen & Plan propre à l'époque & A : plan fixe & B : même orientation \\
+\midrule
+spc-01 & 0 & 1 (0,3\,\%) & 0 \\
+spc-02 & 1 (1,2\,\%) & 1 (0,3\,\%) & 1 (1,4\,\%) \\
+spc-04 & 0 & 1 (0,2\,\%) & 0 \\
+spc-06 & 0 & 1 (0,3\,\%) & 0 \\
+spc-07 & 2 (8,9\,\%) & 2 (11,9\,\%) & 2 (16,9\,\%) \\
+spc-10 & 1 (0,2\,\%) & 0 & 1 (0,8\,\%) \\
+spc-12 & 2 (1,5\,\%) & 0 & 2 (1,7\,\%) \\
+spc-15 & 3 (6,8\,\%) & 2 (9,9\,\%) & 4 (10,0\,\%) \\
+spc-16 & 1 (0,9\,\%) & 1 (0,6\,\%) & 1 (1,5\,\%) \\
+spc-17 & 2 (12,9\,\%) & 0 & 2 (10,9\,\%) \\
+spc-18 & 1 (1,9\,\%) & 1 (0,4\,\%) & 1 (1,2\,\%) \\
+spc-19 & 2 (6,3\,\%) & 1 (3,0\,\%) & 2 (5,6\,\%) \\
+\midrule
+\textbf{Total} & \textbf{15 / 104, cumul moyen 3,4\,\%} & \textbf{11 / 104, 2,3\,\%} & \textbf{16 / 104, 4,2\,\%} \\
+\bottomrule
+\end{tabular}
+\caption{Hausses de volume entre époques consécutives (époques « b » exclues) : nombre et cumul, selon le plan
+utilisé pour la grande ouverture (fermeture du 24 octobre).}
+\end{table}
+
+\textbf{Résultat :}
+\begin{itemize}
+  \item La variante B est légèrement pire partout.
+  \item La variante A aide sur 6 spécimens, très nettement sur spc-17, mais elle empire spc-07 et spc-15.
+  \item Elle crée aussi de petites hausses sur 3 spécimens jusque-là parfaits.
+  \item Elle est inutilisable sur 19 époques, parce que la projection sur le plan imposé se recoupe.
+\end{itemize}
+Le placement du cap n'explique donc qu'une petite partie des hausses (voir la section~\ref{sec:hausses}). L'idée n'a
+pas été intégrée.
+
+\subsection{Relever le cap (abandonné)}
+
+Pour les lambeaux de tissu sous le cap plan, relever le cap a été envisagé. Sur 6 époques mesurées, le tissu dépasse
+le plan de 0,5\,mm au plus : la piste n'aurait pas aidé.
+
+\subsection{Démêlage élargi : options A et B}\label{sec:ab}
+
+Les ouvertures qui gardaient un cap courbe n'étaient, pour la plupart, pas vraiment repliées : leur boucle projetée se
+recoupait en plusieurs endroits, dont au moins un pli de 40 à 287 sommets, plus long que les 20 sommets démêlés. La
+zone concernée est petite (0,03 à 1,7\,\% de l'ouverture). Deux options ont été comparées, dans des fichiers séparés
+(\code{experiments/}), sur les 12 époques encore défectueuses :
+\begin{itemize}
+  \item \textbf{Option A} : démêler les plis jusqu'à 10\,\% des sommets de la boucle (au moins 20) ;
+  \item \textbf{Option B} : comme A, mais si un pli de plus de 20 sommets a été démêlé, le cap plan n'est gardé que si
+  le coin de volume qu'il ajoute reste sous 5\,\% du volume du cerveau.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+Époque & Option A & Option B & Script du 26 octobre \\
+\midrule
+spc-10 e07 & +2,9\,\%, 1 courbe, 6 faces inv. & = A & 2 courbes, 93 faces inv. \\
+spc-12 e08b & +3,7\,\%, 1 courbe, 0 face inv. & = A & 2 courbes, 20 faces inv. \\
+spc-12 e10 & +3,1\,\%, 0 courbe, 0 face inv. & = A & 1 courbe, 36 faces inv. \\
+spc-07 e07 & +3,7\,\%, 1 courbe, 0 face inv. & = A & 2 courbes, 23 faces inv. \\
+\midrule
+spc-15 e06 & \textbf{+9,5\,\%}, 0 courbe, 2 faces inv. & = script (garde-fou) & 1 courbe, 19 faces inv. \\
+spc-07 e03 & \textbf{+11,0\,\%}, 1 courbe, 5 faces inv. & = script (garde-fou) & 2 courbes, 15 faces inv. \\
+spc-07 e06 & \textbf{+9,7\,\%}, 0 courbe, 4 faces inv. & = script (garde-fou) & 1 courbe, 8 faces inv. \\
+spc-07 e07b & \textbf{+5,7\,\%}, 0 courbe, 0 face inv. & = script (garde-fou) & 1 courbe, 14 faces inv. \\
+\bottomrule
+\end{tabular}
+\caption{Options A et B : variation de volume par rapport au script du 26 octobre, nombre de caps courbes et faces
+de cap inversées (normale pointant vers l'intérieur, détectée par une sonde intérieur/extérieur). Quatre autres
+époques sont inchangées par les deux options. Toutes restent étanches.}
+\end{table}
+
+\textbf{Décision : l'option B.} Sur les 4 ouvertures profondément creusées où les options diffèrent, le plan de
+l'option A, placé au sommet du bord, ajoute une tranche de volume qui n'existe pas
+(figure~\ref{fig:options}) :
+\begin{itemize}
+  \item A dépasse MeshFix de 4,5 à 9,5\,\% ;
+  \item A rendrait spc-15 e06 plus gros que e05 (316,6 contre 312,9\,cm\textsuperscript{3}), ce qui est
+  impossible ;
+  \item A ferait passer la variation de spc-07 entre les époques 06 et 07 à $-19\,\%$.
+\end{itemize}
+Sur les 4 époques que les deux options améliorent, le volume reste à 1 à 2\,\% de MeshFix. L'option B a été intégrée
+au script principal le 4 novembre.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{options_a_b.png}
+  \caption{Écart à MeshFix des 8 époques changées par les options A et B. À gauche, les deux options donnent le même
+  cap plan, proche de MeshFix. À droite, le garde-fou de l'option B refuse le cap plan de l'option A, qui surestime
+  le volume de 4,5 à 9,5\,\%.}
+  \label{fig:options}
+\end{figure}
+
+% ===========================================================================
+\section{Validation des volumes}
+
+\subsection{Résultats sur les 130 époques}
+
+Les 130 époques ont été refermées avec le pipeline final le 4 novembre 2026. Les maillages fermés sont dans
+\code{brain_data/output_v2/}. Deux références indépendantes servent à les valider :
+\begin{itemize}
+  \item une \textbf{fermeture en éventail} : le maillage réparé, dont chaque trou est fermé par un éventail plat vers le
+  centroïde de sa boucle, parties intérieures et éloignées retirées ;
+  \item \textbf{MeshFix} (Attene, 2010, via PyMeshFix) : il répare le maillage brut et comble ses trous
+  indépendamment de mon code. Il ne garde que la plus grande composante.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+Spécimen & Époques & Étanches & Avec cap courbe & \multicolumn{2}{c}{Écart à l'éventail} & Écart moyen à MeshFix \\
+ & & & & moyen & max & \\
+\midrule
+spc-01 & 11 & 11 & 0 & 1,6\,\% & 3,4\,\% & 1,0\,\% \\
+spc-02 & 10 & 10 & 0 & 0,9\,\% & 3,2\,\% & 0,5\,\% \\
+spc-04 & 10 & 10 & 1 & 0,1\,\% & 0,2\,\% & 0,1\,\% \\
+spc-06 & 10 & 10 & 0 & 0,3\,\% & 1,2\,\% & 0,2\,\% \\
+spc-07 & 12 & 12 & 7 & 0,8\,\% & 3,7\,\% & 0,8\,\% \\
+spc-10 & 12 & 12 & 1 & 0,4\,\% & 2,4\,\% & 0,2\,\% \\
+spc-12 & 12 & 12 & 1 & 0,8\,\% & 3,4\,\% & 0,5\,\% \\
+spc-15 & 14 & 14 & 1 & 0,7\,\% & 2,3\,\% & 0,7\,\% \\
+spc-16 & 12 & 12 & 0 & 0,1\,\% & 0,3\,\% & 0,0\,\% \\
+spc-17 & 7 & 7 & 0 & 0,2\,\% & 0,3\,\% & 0,1\,\% \\
+spc-18 & 8 & 8 & 0 & 0,1\,\% & 0,4\,\% & 0,0\,\% \\
+spc-19 & 12 & 12 & 0 & 0,2\,\% & 1,8\,\% & 0,1\,\% \\
+\midrule
+\textbf{Total} & \textbf{130} & \textbf{130} & \textbf{11} & \textbf{0,53\,\%} & \textbf{3,7\,\%} &
+\textbf{0,36\,\%} \\
+\bottomrule
+\end{tabular}
+\caption{Résultats par spécimen (fermeture du 4 novembre). Les écarts sont en valeur absolue. Le détail par époque
+est en annexe~\ref{sec:annexe}.}
+\label{tab:resultats}
+\end{table}
+
+Le cap plan, placé du côté extérieur de l'ouverture, ajoute un petit coin de volume : c'est pourquoi les plus grands
+écarts à l'éventail sont positifs (figure~\ref{fig:incertitude}). Contre MeshFix, l'écart maximal est de 3,9\,\%
+(spc-15 e06, dont l'ouverture repliée garde un cap courbe).
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{incertitude_fermeture.png}
+  \caption{Écart de volume de chaque époque par rapport (a) à la fermeture en éventail et (b) à MeshFix, par
+  spécimen.}
+  \label{fig:incertitude}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{volumes_par_epoque.png}
+  \caption{Volume de chaque époque le long de chaque dissection (fermeture du 4 novembre). La courbe pointillée
+  donne le volume de MeshFix, presque toujours confondu avec le mien. Les segments rouges marquent une hausse de
+  volume entre époques consécutives ; les cercles vides sont les époques « b », placées à l'abscisse de leur
+  époque.}
+  \label{fig:volumes}
+\end{figure}
+
+\subsection{Incertitude des variations entre époques}
+
+Pour les 104 étapes entre époques consécutives (époques « b » exclues), la variation de volume a été calculée avec
+les trois fermetures : la mienne, l'éventail et MeshFix. Les deux époques d'une étape sont toujours fermées par la même
+méthode.
+\begin{itemize}
+  \item L'écart médian entre les trois méthodes est de 0,15\,\%.
+  \item Pour 103 des 104 variations, l'écart est plus petit que la variation elle-même, et les trois méthodes donnent
+  le même signe.
+  \item La seule exception est spc-15 06$\to$07, avec un écart de 4,4\,\%, à cause de l'ouverture repliée de
+  l'époque 06.
+  \item Une étape typique retire 8,7\,\% du volume (médiane des baisses).
+\end{itemize}
+Ces chiffres ont été calculés sur la fermeture du 24 octobre.
+
+% ===========================================================================
+\section{Les hausses de volume : le bord du scan bouge}\label{sec:hausses}
+
+\textbf{15 des 104 étapes} montrent une hausse de volume, de +0,3 à +15,3\,\%. Les trois fermetures trouvent
+exactement les mêmes 15 étapes : la fermeture n'en est pas la cause. Chaque hausse a été comparée à 7 étapes
+normales servant de témoins.
+
+\textbf{Causes exclues :}
+\begin{itemize}
+  \item \textbf{Unités et référentiel.} Tout est en mètres, et les époques d'un spécimen sont déjà recalées : la
+  distance médiane d'une époque à la précédente est de 0,4 à 0,7\,mm.
+  \item \textbf{Échelle.} Par ICP de similarité, le facteur d'échelle est de 0,992 à 1,008 pour les hausses, comme
+  pour les témoins.
+  \item \textbf{Coin de volume ajouté par les caps.} Il représente 0,04 à 2\,\% par époque, comme pour les témoins.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{4.6cm}L}
+\toprule
+Cause & Étapes & Mesure \\
+\midrule
+La face de coupe se déplace vers l'extérieur & 9 / 15, dont spc-07 09$\to$10 (+13,4\,\%), spc-17 07$\to$08
+(+15,3\,\%), spc-19 11$\to$12 (+12,9\,\%) & Le cap principal et sa boucle sont 2,2 à 5,1\,mm plus loin, avec des
+plans presque parallèles (< 1,5°). La tranche correspondante (19 à 57\,cm\textsuperscript{3}) est du même ordre que
+la hausse. \\
+Fermeture de l'époque précédente & 2 / 15 : spc-07 03$\to$05, spc-15 08$\to$09 & Ouvertures repliées, avec de
+nombreux caps courbes, ou petits trous sous le cap. L'option B réduit ces hausses de +3,2 à +2,6\,\% et de +5,2 à
++3,1\,\%. \\
+Dans l'incertitude & 4 / 15 (+0,3 à +1,9\,\%) & Le cap se déplace de 0,5 à 1,2\,mm, comme chez les témoins. \\
+\bottomrule
+\end{tabularx}
+\caption{Causes des 15 hausses de volume (diagnostics de \code{abstract/scripts/}).}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{bord_scanne.png}
+  \caption{(a) La surface de l'époque 8 de spc-17 (orange) dépasse celle de l'époque 7 du côté de la coupe
+  (+15\,\% de volume). (b) La variation de volume suit le déplacement du cap principal vers l'extérieur : de 2 à
+  4\,\% par millimètre.}
+  \label{fig:bord}
+\end{figure}
+
+\textbf{Conséquence.} La face de coupe mesure 70 à 120\,cm\textsuperscript{2} : chaque millimètre de déplacement du
+bord change donc le volume de 2 à 4\,\%. Même chez les témoins, le bord bouge de $-2,2$ à $+1,9$\,mm entre époques,
+soit environ $\pm$5 à 8\,\% du volume. C'est plus que l'incertitude de la fermeture (au plus 3,4\,\%), et du même
+ordre qu'une étape typique de dissection (8,7\,\%). La cause de ce déplacement reste inconnue : recadrage manuel,
+affaissement sur le support, couverture photographique ou recalage des époques. Ce résultat est le message principal
+de l'abstract soumis à l'ISMRM 2027.
+
+% ===========================================================================
+\section{Conclusion}
+
+Le problème d'origine (des parties du maillage qui s'inversent après la première époque) venait d'un retournement
+inconditionnel du cap, d'une bande latérale à moitié inversée et d'une propagation d'orientation de VTK qui masquait
+ces erreurs. Leur correction a révélé d'autres défauts, réglés un à un et validés à chaque fois sur l'ensemble des
+données :
+\begin{itemize}
+  \item les projections qui se recoupent ;
+  \item la triangulation qui perd des points ;
+  \item les arêtes non-manifold ;
+  \item le plan placé du mauvais côté ;
+  \item les fragments de scan.
+\end{itemize}
+Les \textbf{130 époques} sont maintenant étanches, avec des volumes à 0,36\,\% de MeshFix en moyenne. Deux idées
+séduisantes ont été écartées après mesure : les plans inclinés et le plan de l'époque 1. L'option A, elle, a été
+remplacée par une version avec garde-fou. Enfin, l'étude des variations entre époques montre que la principale
+source d'incertitude n'est plus la fermeture, mais le bord du scan, qui se déplace de quelques millimètres d'une
+époque à l'autre.
+
+\textbf{Le vrai problème vient de l'acquisition.} Mon algorithme donne des volumes presque identiques à ceux de
+MeshFix, une méthode indépendante : 0,36\,\% d'écart en moyenne, et les mêmes 15 hausses de volume. La fermeture
+n'est donc plus le facteur limitant. Les maillages BraDiPho ont d'abord été produits pour la visualisation, et
+visuellement, ce sont de très beaux maillages. Comme entrée d'un algorithme de fermeture et de mesure de volume, ils ne
+sont toutefois pas le meilleur point de départ possible :
+\begin{itemize}
+  \item la face de coupe n'est pas photographiée ;
+  \item le bord du scan se déplace de quelques millimètres d'une époque à l'autre ;
+  \item les défauts de scan (arêtes non-manifold, plis, fragments, débris inversés) sont nombreux.
+\end{itemize}
+Certains maillages sont trop dégénérés à l'entrée pour produire une belle sortie, quelle que soit la méthode de
+fermeture. C'est le cas des 11 époques dont une ouverture vraiment repliée garde un cap courbe. Pour que ces maillages
+servent à mesurer des volumes fiables, c'est l'acquisition qu'il faut d'abord contrôler, et non la fermeture.
+
+\subsection*{Pistes pour l'acquisition}
+
+La photogrammétrie reconstruit la géométrie à partir de la texture : elle apparie des points entre les photos, puis
+les triangule. Sur un cerveau, dont la surface est humide, brillante et peu texturée par endroits, cet appariement est
+fragile, ce qui explique une partie des trous, des plis et des débris. L'échelle, elle, n'est connue que par une
+référence placée dans la scène. Les méthodes \emph{actives}, qui mesurent la géométrie directement, sont mieux adaptées
+à une mesure de volume (tableau~\ref{tab:acquisition}).
+
+\begin{table}[!htbp]
+\centering
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.2cm}LLL}
+\toprule
+Méthode & Principe & Pourquoi c'est une bonne approche & Points d'attention \\
+\midrule
+Lumière structurée & Un projecteur envoie un motif connu (franges, grille) ; une caméra observe sa déformation
+sur la surface et en déduit la profondeur par triangulation. & La géométrie est mesurée directement, à l'échelle, et
+dépend peu de la texture. Les scanners de bureau atteignent une précision de l'ordre du dixième de millimètre. La
+surface obtenue est dense et continue : moins de défauts à réparer. & Les reflets des surfaces humides peuvent laisser
+des trous : l'éclairage doit être contrôlé. Plusieurs vues sont à fusionner. \\
+Lidar & Un laser mesure la distance à chaque point, par temps de vol ou, pour les scanners de proximité, par
+triangulation laser. & La distance est mesurée directement : l'échelle est métrique sans référence. La mesure est
+indépendante de l'éclairage et de la texture, rapide et répétable d'une époque à l'autre. & Les lidars grand public
+(téléphones, tablettes) ont une résolution de l'ordre du centimètre, trop grossière pour un hémisphère : il faut un
+scanner laser de proximité. \\
+\bottomrule
+\end{tabularx}
+\caption{Deux méthodes d'acquisition actives à envisager pour mesurer des volumes.}
+\label{tab:acquisition}
+\end{table}
+
+Quelle que soit la méthode, quelques précautions supprimeraient l'essentiel du problème observé ici :
+\begin{itemize}
+  \item numériser les \textbf{deux faces} à chaque époque et les fusionner : il n'y aurait plus de face ouverte, donc
+  plus de cap à poser ni de bord qui se déplace ;
+  \item fixer le spécimen sur un \textbf{support rigide avec des marqueurs}, pour que toutes les époques partagent le
+  même référentiel ;
+  \item placer une \textbf{référence d'échelle} connue dans chaque acquisition ;
+  \item obtenir, si possible, un volume de référence indépendant, par exemple une IRM \emph{ex vivo} du spécimen avant
+  la dissection, pour valider le volume de la première époque.
+\end{itemize}
+
+% ===========================================================================
+\clearpage
+\appendix
+\section{Annexe : volume de chaque époque}\label{sec:annexe}
+
+Fermeture du 4 novembre 2026. Les colonnes « courbes » donnent le nombre de caps courbes avec le pipeline actuel et
+avec celui du 24 octobre (avant tout démêlage). Les écarts sont signés.
+
+{\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{llrccrrr}
+\toprule
+Spécimen & Époque & Volume (cm\textsuperscript{3}) & Courbes & Courbes (24 oct.) & Éventail (\%) & MeshFix (\%) &
+Temps (s) \\
+\midrule
+\endfirsthead
+\toprule
+Spécimen & Époque & Volume (cm\textsuperscript{3}) & Courbes & Courbes (24 oct.) & Éventail (\%) & MeshFix (\%) &
+Temps (s) \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\input{tables/volumes.tex}
+\end{longtable}
+}
+
+\section{Annexe : reproduire les résultats}
+
+{\footnotesize
+\begin{verbatim}
+python close_opening_scripts/close_planar_hole.py \
+    -i <epoque>.ply -o <sortie>.ply --meshFilter 1e-5
+python batch_close_all.py --out brain_data/output_v2 --workers 4
+python experiments/compare_options.py              # options A et B
+python -m unittest tests.test_close_planar_hole    # 31 tests
+python report/scripts/make_figures.py              # figures et tableau
+# rendus copiés depuis l'abstract :
+cp abstract/figures/fig1_pipeline.png     report/figures/rendu_fermeture.png
+cp abstract/figures/fig2_failures.png     report/figures/rendu_defauts.png
+cp abstract/figures/fig5_scanned_edge.png report/figures/bord_scanne.png
+cd report && pdflatex rapport.tex && pdflatex rapport.tex
+\end{verbatim}
+}
+
+Les données de ce rapport sont dans \code{report/data/} :
+\begin{itemize}
+  \item \code{volumes.csv} : mes volumes, la référence en éventail, MeshFix et la fermeture du 24 octobre ;
+  \item \code{options_comparison.csv} : la comparaison des options A et B.
+\end{itemize}
+
+\end{document}

@@ -1,0 +1,13 @@
+epoch,current_curved_caps,option_a_watertight,option_a_volume_change_%,option_a_curved_caps,option_a_inverted_faces,option_a_inverted_mm2,option_b_watertight,option_b_volume_change_%,option_b_curved_caps,option_b_inverted_faces,option_b_inverted_mm2,option_b_guard
+spc-10_hem-L_epo-07,2,True,2.91,1,6,0.52,True,2.91,1,6,0.52,OPTION B: opening of 4531 vertices keeps its planar cap (wedge 2.3 % of volume)
+spc-12_hem-R_epo-08b,2,True,3.66,1,0,0.0,True,3.66,1,0,0.0,OPTION B: opening of 2772 vertices keeps its planar cap (wedge 3.4 % of volume)
+spc-12_hem-R_epo-10,1,True,3.07,0,0,0.0,True,3.07,0,0,0.0,OPTION B: opening of 2998 vertices keeps its planar cap (wedge 2.6 % of volume)
+spc-15_hem-L_epo-06,1,True,9.48,0,2,0.44,True,0.0,1,19,1.78,"WARNING: opening of 2494 vertices: planar cap would add 9.0 % of volume, closed with a curved cap instead of a planar one."
+spc-15_hem-L_epo-08,0,True,0.0,0,6,1.95,True,0.0,0,6,1.95,
+spc-07_hem-L_epo-02,3,True,0.0,3,160,2.44,True,0.0,3,160,2.44,
+spc-07_hem-L_epo-03,2,True,11.01,1,5,0.21,True,0.0,2,15,4.01,"WARNING: opening of 1558 vertices: planar cap would add 11.5 % of volume, closed with a curved cap instead of a planar one."
+spc-07_hem-L_epo-06,1,True,9.65,0,4,1.49,True,0.0,1,8,3.05,"WARNING: opening of 1064 vertices: planar cap would add 10.1 % of volume, closed with a curved cap instead of a planar one."
+spc-07_hem-L_epo-07,2,True,3.72,1,0,0.0,True,3.72,1,0,0.0,OPTION B: opening of 1633 vertices keeps its planar cap (wedge 3.5 % of volume)
+spc-07_hem-L_epo-07b,1,True,5.72,0,0,0.0,True,0.0,1,14,2.09,"WARNING: opening of 1433 vertices: planar cap would add 5.4 % of volume, closed with a curved cap instead of a planar one."
+spc-07_hem-L_epo-09,0,True,0.0,0,1,0.61,True,0.0,0,1,0.61,
+spc-07_hem-L_epo-10b,1,True,0.0,1,35,5.74,True,0.0,1,35,5.74,

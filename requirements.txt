@@ -1,0 +1,12 @@
+# Core runtime dependencies
+numpy
+scipy
+matplotlib
+trimesh
+pyvista
+shapely
+triangle
+vtk
+
+# Development dependencies
+ruff
